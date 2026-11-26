@@ -108,7 +108,19 @@ fn manifest(cx: &Context, dir: &str) -> Option<Manifest> {
 fn clips(cx: &Context, dir: &str) -> Option<Clips> {
     let path = format!("{}/clips.json", deck::key(dir));
     let bytes = platform::output_read(cx, &path, 0, MANIFEST_MAX).ok()?;
-    Clips::parse(&bytes)
+    let mut clips = Clips::parse(&bytes)?;
+    // The clips are files in the deck, and can go (a clean checkout, a
+    // deleted `slides/`): a slide has its animation only while the show
+    // build's own record of it (`slides/<Slide>.json`) is still there.
+    let built: Vec<String> = host::list(cx, &deck::join(dir, "slides"), 2_000)
+        .map(|all| all.into_iter().map(|e| e.name).collect())
+        .unwrap_or_default();
+    clips.slides.retain(|s| {
+        built
+            .iter()
+            .any(|name| name.strip_suffix(".json") == Some(s.name.as_str()))
+    });
+    Some(clips)
 }
 
 /// The file Manimble's show build rewrites as each slide's animation
