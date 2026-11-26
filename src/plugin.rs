@@ -637,6 +637,7 @@ fn file_view(cx: &Context, file: &str) -> Value {
             rendering: d["job"].is_string(),
             job_error: d["error"].as_str(),
             ago: m.as_ref().and_then(|m| ago(m.at)),
+            goto: None,
         },
         &view::Shown {
             file,
@@ -667,6 +668,7 @@ fn overview(cx: &Context) -> Value {
     let key = deck::key(&dir);
     let d = deck_state(cx, &dir);
     let m = manifest(cx, &dir);
+    let goto = get(cx, "goto");
     view::overview(
         Some(&view::Deck {
             dir: &dir,
@@ -675,6 +677,9 @@ fn overview(cx: &Context) -> Value {
             rendering: d["job"].is_string(),
             job_error: d["error"].as_str(),
             ago: m.as_ref().and_then(|m| ago(m.at)),
+            goto: (goto["dir"] == dir.as_str())
+                .then(|| goto["slide"].as_str().zip(goto["n"].as_u64()))
+                .flatten(),
         }),
         &decks,
     )
@@ -808,6 +813,16 @@ impl Plugin for Manimble {
                     return Err("not a workspace folder".into());
                 }
                 shown(&cx, &dir);
+                Ok(Some(overview(&cx)))
+            }
+            ("slides", "show") => {
+                let dir = payload["dir"].as_str().ok_or("which deck?")?;
+                let slide = payload["slide"].as_str().ok_or("which slide?")?;
+                put(
+                    &cx,
+                    "goto",
+                    &json!({"dir": dir, "slide": slide, "n": host::now_ms()}),
+                );
                 Ok(Some(overview(&cx)))
             }
             ("slides", "find") => {

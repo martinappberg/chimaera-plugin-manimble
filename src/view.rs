@@ -23,6 +23,9 @@ pub struct Deck<'a> {
     /// Why the last job gave no manifest (python3 missing, it crashed).
     pub job_error: Option<&'a str>,
     pub ago: Option<String>,
+    /// The slide someone asked to see (its name), and a number that changes
+    /// each time they ask: the viewer goes there again on a new number.
+    pub goto: Option<(&'a str, u64)>,
 }
 
 /// The file view's own state: which file, and which side of it.
@@ -113,7 +116,7 @@ fn tag(s: &Slide) -> Option<&'static str> {
 
 /// The deck in the app's slide viewer: every build of every slide, the
 /// strip, the show (hidden slides skipped) and the presenter's view.
-/// `start` is the slide to open on.
+/// `start` is the slide to open on; without one, the slide `d.goto` names.
 fn deck_node(d: &Deck, m: &Manifest, start: Option<&str>) -> Value {
     // A screen is at most 256 KiB: a long deck's notes are cut to fit,
     // evenly, rather than the whole screen being refused.
@@ -186,6 +189,9 @@ fn deck_node(d: &Deck, m: &Manifest, start: Option<&str>) -> Value {
     });
     if let Some(start) = start {
         node["start"] = json!(start);
+    } else if let Some((slide, n)) = d.goto {
+        node["start"] = json!(slide);
+        node["startKey"] = json!(n);
     }
     node
 }
@@ -328,8 +334,12 @@ pub fn overview(d: Option<&Deck>, decks: &[String]) -> Value {
                     Some(n) => format!("{n}  {}", s.name),
                     None => s.name.clone(),
                 },
-                "subtitle": format!("{}:{}", s.file, s.line.max(1)),
+                // The name shows the slide in the viewer; the place under it
+                // opens its code.
+                "subtitle": format!("{}:{line}", deck::file_name(&file)),
                 "badges": badges,
+                "action": "show",
+                "payload": {"dir": d.dir, "slide": s.name},
                 "file": file,
                 "line": line,
             })
@@ -379,6 +389,7 @@ mod tests {
             rendering: false,
             job_error: None,
             ago: None,
+            goto: None,
         }
     }
 
@@ -588,9 +599,22 @@ mod tests {
         assert!(viewer["start"].is_null());
         let list = &all(&tree, "list")[0];
         assert_eq!(list["items"][0]["title"], "1  Title");
+        assert_eq!(list["items"][0]["action"], "show");
+        assert_eq!(list["items"][0]["payload"]["slide"], "Title");
         assert_eq!(list["items"][2]["line"], 33);
         assert_eq!(list["items"][2]["badges"][0]["tone"], "bad");
         assert_eq!(all(&tree, "select")[0]["value"], "talk/deck");
         assert_eq!(overview(None, &[])["root"]["type"], "empty");
+    }
+
+    #[test]
+    fn a_slide_picked_from_the_list_is_where_the_viewer_goes() {
+        let m = manifest();
+        let mut d = deck(Some(&m));
+        d.goto = Some(("Method", 7));
+        let tree = overview(Some(&d), &["talk/deck".into()]);
+        let viewer = &all(&tree, "slides")[0];
+        assert_eq!(viewer["start"], "Method");
+        assert_eq!(viewer["startKey"], 7);
     }
 }

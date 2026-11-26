@@ -26,6 +26,7 @@ slot = "file"
 id = "slides"
 title = "Manimble"
 slot = "tab"
+icon = "slides"
 
 # A Manimble project keeps its deck in `<project>/deck/`: the slide files and
 # order.txt (the show's order).
