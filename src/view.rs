@@ -6,6 +6,10 @@ use chimaera_plugin_api::ui;
 
 use crate::deck::{self, Manifest, Slide};
 
+/// Speaker notes one screen carries, in bytes (a screen is at most 256 KiB,
+/// and the slides' pictures and places need their share).
+const NOTES_BUDGET: usize = 96 << 10;
+
 pub const INSTALL_URL: &str = "https://pachterlab.github.io/Manimble/getting-started/installation/";
 
 /// What a screen knows about one deck.
@@ -111,6 +115,35 @@ fn tag(s: &Slide) -> Option<&'static str> {
 /// strip, the show (hidden slides skipped) and the presenter's view.
 /// `start` is the slide to open on.
 fn deck_node(d: &Deck, m: &Manifest, start: Option<&str>) -> Value {
+    // A screen is at most 256 KiB: a long deck's notes are cut to fit,
+    // evenly, rather than the whole screen being refused.
+    let written: usize = m
+        .slides
+        .iter()
+        .map(|s| s.notes.len() + s.builds.iter().map(|b| b.notes.len()).sum::<usize>())
+        .sum();
+    let each = if written > NOTES_BUDGET {
+        (NOTES_BUDGET
+            / m.slides
+                .iter()
+                .map(|s| 1 + s.builds.len())
+                .sum::<usize>()
+                .max(1))
+        .max(80)
+    } else {
+        usize::MAX
+    };
+    let fit = |notes: &str| -> String {
+        if notes.len() <= each {
+            return notes.to_string();
+        }
+        let mut cut: String = notes.chars().take(each.saturating_sub(1)).collect();
+        while cut.len() >= each {
+            cut.pop();
+        }
+        cut.push('…');
+        cut
+    };
     let slides: Vec<Value> = m
         .slides
         .iter()
@@ -121,7 +154,7 @@ fn deck_node(d: &Deck, m: &Manifest, start: Option<&str>) -> Value {
                 .map(|b| {
                     let mut build = json!({"src": picture(d.key, &b.png)});
                     if !b.notes.is_empty() {
-                        build["notes"] = json!(b.notes);
+                        build["notes"] = json!(fit(&b.notes));
                     }
                     build
                 })
@@ -135,7 +168,7 @@ fn deck_node(d: &Deck, m: &Manifest, start: Option<&str>) -> Value {
                 "builds": builds,
             });
             if !s.notes.is_empty() {
-                slide["notes"] = json!(s.notes);
+                slide["notes"] = json!(fit(&s.notes));
             }
             if let Some(tag) = tag(s) {
                 slide["tag"] = json!(tag);
@@ -419,6 +452,48 @@ mod tests {
             "3 slides · 1 doesn't render"
         );
         assert_eq!(all(&tree, "diagnostics")[0]["key"], "deck-talk-1");
+    }
+
+    #[test]
+    fn a_long_decks_notes_are_cut_to_fit_one_screen() {
+        let slides: Vec<Value> = (0..300)
+            .map(|i| {
+                json!({"name": format!("S{i}"), "file": "s.py", "line": 1, "shown": true,
+                            "builds": [{"png": "a.png", "notes": "é".repeat(900)}],
+                            "notes": "n".repeat(3000)})
+            })
+            .collect();
+        let m = Manifest::parse(
+            json!({"v": 1, "state": "ok", "slides": slides})
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+        let tree = file(
+            &deck(Some(&m)),
+            &Shown {
+                file: "talk/deck/s.py",
+                mode: "slides",
+            },
+        );
+        let size = tree.to_string().len();
+        assert!(size < 200 << 10, "{size}");
+        let viewer = &all(&tree, "slides")[0];
+        let note = viewer["slides"][0]["notes"].as_str().unwrap();
+        assert!(note.ends_with('…') && note.len() < 3000, "{}", note.len());
+        // Short notes are left as written.
+        let short = manifest();
+        let tree = file(
+            &deck(Some(&short)),
+            &Shown {
+                file: "talk/deck/slides.py",
+                mode: "slides",
+            },
+        );
+        assert_eq!(
+            all(&tree, "slides")[0]["slides"][0]["notes"],
+            "Welcome everyone."
+        );
     }
 
     #[test]
