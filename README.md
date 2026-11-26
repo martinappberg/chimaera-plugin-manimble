@@ -20,7 +20,7 @@ Animations are different, and only happen when you press **Animate**. It runs Ma
 
 - **Manimble's engine and a Python with Manim.** With the Manimble app installed on a Mac (`/Applications/Manimble.app` and its Python under `~/Library/Application Support/Manimble/python`), nothing else. Elsewhere, set **Python with Manim** and **Manimble engine** in the plugin's settings (a checkout's `engine/` folder), or have `MANIMBLE_PYTHON` / `MANIMBLE_ENGINE` in the environment your terminals get. Tested with Manimble 0.4.6.
 - **`python3` on the host**, to start the driver (any Python 3.6 or later; it only needs the standard library).
-- **A Chimaera that draws the `slides` node** (the slide viewer for plugin decks). Set `[requires] chimaera` to that release before publishing.
+- **Chimaera 0.77.0 or later**, the first release with the slide viewer for plugin decks (the `slides` node). There, Manimble is on the Extensions page under Presentations; or `chimaera plugin add martinappberg/chimaera-plugin-manimble`.
 
 It is a privileged plugin: it runs `python3`, and a deck is Python code that runs when its slides are rendered, with your access. Switch it on only in workspaces whose decks you trust.
 

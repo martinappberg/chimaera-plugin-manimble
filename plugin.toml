@@ -75,6 +75,10 @@ label = "Time limit (seconds)"
 description = "A render that runs longer is stopped; what it finished is kept."
 scope = "host"
 
+# The slide viewer for plugin decks (the `slides` node) shipped in 0.77.0.
+[requires]
+chimaera = ">=0.77.0"
+
 [recommends]
 summary = "Manimble's own skills teach claude and codex to write slides that stay editable on Manimble's canvas, start a deck from an outline, and import or export one. Optional: the slides and tools here work without them."
 
