@@ -2,7 +2,7 @@ id = "manimble"
 name = "Manimble"
 version = "0.1.0"
 summary = "Manimble decks open as slides beside their code, and agents see every slide they write."
-description = "A Manimble deck is a folder of Python: one Manim Slides class per slide. With this plugin a deck's files open with their rendered slides beside the code, every build of every slide, redrawn seconds after you or an agent save; you can present from there, with a presenter view of your notes and the next click; a slide that fails says where; and manimble_slides shows an agent the same pictures, so it checks its own work. The pictures come from Manimble's own engine, run by the one program this plugin starts (python3): the Manimble app installed on this computer, or the engine and Python you point it at. Your deck is only read; renders stay in the plugin's own folder."
+description = "A Manimble deck is a folder of Python: one Manim Slides class per slide. With this plugin a deck's files open with their rendered slides beside the code, every build of every slide, redrawn seconds after you or an agent save; you can present from there, with the real Manim animations once you build them and a presenter view of your notes and the next click; a slide that fails says where; and manimble_slides shows an agent the same pictures, so it checks its own work. The pictures come from Manimble's own engine, run by the one program this plugin starts (python3): the Manimble app installed on this computer, or the engine and Python you point it at. Rendering only reads your deck and keeps its pictures in the plugin's own folder; building animations (the Animate button) is Manimble's own show build, which writes slides/ in the deck and media/ beside it, as presenting in Manimble does."
 homepage = "https://github.com/martinappberg/chimaera-plugin-manimble"
 api = "0.2"
 
@@ -14,7 +14,7 @@ mcp_tools = ["manimble_slides", "manimble_guide"]
 events = ["file-saved", "file-changed", "job-finished", "settings-changed"]
 
 [adds]
-ui = ["A deck's slides beside its code, every build, redrawn as it changes · present and a presenter view, hidden slides skipped · a Manimble tab with the whole show"]
+ui = ["A deck's slides beside its code, every build, redrawn as it changes · present with its animations and a presenter view, hidden slides skipped · a Manimble tab with the whole show"]
 agents = ["manimble_slides shows an agent its slides and what fails to render · manimble_guide"]
 
 [[views]]

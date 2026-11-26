@@ -9,14 +9,22 @@ slide, and writes `deck.json` into the plugin's own output folder: the slides
 in show order, a picture of each build, each slide's objects with the line of
 code that made them, and render errors.
 
-The deck folder is only read. The engine's cache lives in the output folder
-too, so an unchanged slide is never rendered twice.
+Rendering only reads the deck folder. The engine's cache lives in the output
+folder too, so an unchanged slide is never rendered twice.
+
+`clips` builds the show's animations: Manimble's own show build (what its
+Present does), which writes the Manim Slides clips into `<deck>/slides/` and
+Manim's files into `media/` beside the deck, where the Manimble app keeps and
+reuses them too. It writes `clips.json` into the output folder as slides
+finish: each built slide's clips, by their path in the deck.
 
 Standard library only, and no syntax newer than Python 3.6: the interpreter
 that starts this may be any `python3`, not the one that has Manim.
 """
 
 import argparse
+import ast
+import collections
 import hashlib
 import json
 import os
@@ -28,6 +36,7 @@ import threading
 import time
 
 MANIFEST = "deck.json"
+CLIPS = "clips.json"
 VERSION = 1
 OBJECTS_PER_SLIDE = 80
 VALUE_CHARS = 160
@@ -175,7 +184,7 @@ class EngineClosed(Exception):
 class Engine:
     """The JSON-lines client: one request at a time, events counted."""
 
-    def __init__(self, python, engine, deck, out):
+    def __init__(self, python, engine, deck, out, log="engine.log"):
         env = dict(os.environ)
         if engine:
             env["PYTHONPATH"] = engine + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
@@ -186,7 +195,7 @@ class Engine:
         extra = [os.path.dirname(python)] + [os.path.expanduser(p) for p in EXTRA_PATH]
         path = env.get("PATH", "/usr/bin:/bin").split(os.pathsep)
         env["PATH"] = os.pathsep.join(path + [p for p in extra if os.path.isdir(p) and p not in path])
-        self.log = open(os.path.join(out, "engine.log"), "w")
+        self.log = open(os.path.join(out, log), "w")
         self.proc = subprocess.Popen(
             [python, "-u", "-m", "manimble.rpc"],
             stdin=subprocess.PIPE,
@@ -197,6 +206,9 @@ class Engine:
             universal_newlines=True,
         )
         self.lines = queue.Queue()
+        # What the engine said unasked while a request waited: `next_event`
+        # hands them out in order.
+        self.events = collections.deque(maxlen=4000)
         self.next_id = 0
         self.rendered = 0
         threading.Thread(target=self._read, daemon=True).start()
@@ -235,10 +247,33 @@ class Engine:
             if msg.get("event") == "rendered":
                 self.rendered += 1
             if msg.get("id") != mine:
+                if msg.get("event"):
+                    self.events.append(msg)
                 continue
             if "error" in msg:
                 raise RuntimeError(str(msg["error"]))
             return msg.get("result") or {}
+
+    def next_event(self, deadline):
+        """The next thing the engine says unasked. Raises as `call` does."""
+        while True:
+            if self.events:
+                return self.events.popleft()
+            left = deadline - time.time()
+            if left <= 0:
+                raise TimeoutError("event")
+            try:
+                line = self.lines.get(timeout=left)
+            except queue.Empty:
+                raise TimeoutError("event")
+            if line is None:
+                raise EngineClosed()
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(msg, dict) and msg.get("event"):
+                return msg
 
     def close(self):
         try:
@@ -360,6 +395,53 @@ def describe(engine, python, out, summary, shown, deadline):
     return slide
 
 
+def source_keys(deck, scenes):
+    """A key per slide that changes when its animation may have: the slide's
+    own class, whatever else its file holds that is not a slide, and the
+    deck's files that hold no slide (helpers, manim.cfg). Animations built
+    for one key are shown only while the slide still has it."""
+    own = {}
+    for s in scenes:
+        if s.get("file") and s.get("name"):
+            own.setdefault(s["file"], set()).add(s["name"])
+    support = hashlib.sha1()
+    try:
+        names = sorted(os.listdir(deck))
+    except OSError:
+        names = []
+    for name in names:
+        if name in own or not (name.endswith(".py") or name == "manim.cfg"):
+            continue
+        try:
+            with open(os.path.join(deck, name), "rb") as f:
+                support.update(name.encode("utf-8") + b"\0" + hashlib.sha1(f.read()).digest())
+        except OSError:
+            continue
+    keys = {}
+    for file, slides in own.items():
+        try:
+            with open(os.path.join(deck, file), encoding="utf-8") as f:
+                text = f.read()
+            tree = ast.parse(text)
+        except (OSError, ValueError, SyntaxError):
+            continue
+        lines = text.split("\n")
+        tops = [n.lineno for n in tree.body] + [len(lines) + 1]
+        rest = hashlib.sha1(support.digest())
+        spans = {}
+        for i, node in enumerate(tree.body):
+            span = "\n".join(lines[tops[i] - 1:tops[i + 1] - 1])
+            if isinstance(node, ast.ClassDef) and node.name in slides:
+                spans[node.name] = span
+            else:
+                rest.update(span.encode("utf-8"))
+        for name, span in spans.items():
+            h = hashlib.sha1(rest.digest())
+            h.update(span.encode("utf-8"))
+            keys[name] = h.hexdigest()[:16]
+    return keys
+
+
 def render(args):
     started = time.time()
     deadline = started + max(20, args.deadline)
@@ -410,8 +492,10 @@ def render(args):
                 manifest["slides"].append(dict(summary, shown=False, builds=[], objects=[], notes=""))
                 continue
             manifest["slides"].append(describe(engine, python, out, summary, False, deadline))
+        keys = source_keys(deck, (state.get("scenes") or []) + (state.get("unusedScenes") or []))
         for slide in manifest["slides"]:
             keep_last_good(slide, before)
+            slide["src"] = keys.get(slide.get("name") or "", "")
         for slide in manifest["slides"]:
             if slide.get("size"):
                 manifest["size"] = slide["size"]
@@ -459,9 +543,9 @@ def keep_last_good(slide, before):
     slide["stale"] = True
 
 
-def log_tail(out, lines=12):
+def log_tail(out, lines=12, name="engine.log"):
     try:
-        with open(os.path.join(out, "engine.log"), errors="replace") as f:
+        with open(os.path.join(out, name), errors="replace") as f:
             return "\n".join(f.read().strip().splitlines()[-lines:])
     except OSError:
         return ""
@@ -545,6 +629,114 @@ def sheets(python, out, manifest):
     return ["sheets/" + n for n in names if os.path.isfile(os.path.join(folder, n))]
 
 
+def built_clips(pages, deck, keys):
+    """The engine's show pages as each built slide's clips, in build order.
+    A page of a slide still building, or of one whose build failed, has a
+    `pending` flag and is left out."""
+    root = os.path.realpath(deck)
+    out = {}
+    for page in pages:
+        name = page.get("scene") or ""
+        if not name or "pending" in page:
+            continue
+        file = ""
+        if isinstance(page.get("file"), str):
+            try:
+                file = os.path.relpath(os.path.realpath(page["file"]), root).replace(os.sep, "/")
+            except ValueError:
+                file = ""
+            if file.startswith(".."):
+                file = ""
+        entry = out.setdefault(name, {"src": keys.get(name, ""), "clips": []})
+        entry["clips"].append({
+            "file": file,
+            "kind": page.get("kind") or "video",
+            "loop": bool(page.get("loop")),
+            "auto": bool(page.get("autoNext")),
+            "rate": float(page.get("rate") or 1.0),
+        })
+    return out
+
+
+def clips(args):
+    started = time.time()
+    deadline = started + max(30, args.deadline)
+    out = os.path.abspath(args.out)
+    deck = os.path.abspath(args.deck)
+    os.makedirs(out, exist_ok=True)
+    path = os.path.join(out, CLIPS)
+    result = {"v": VERSION, "deck": deck, "at": now_ms(), "height": args.height,
+              "state": "building", "of": 0, "slides": {}, "failed": {}}
+
+    def finish(state, code, **more):
+        result["state"] = state
+        result["took_ms"] = int((time.time() - started) * 1000)
+        result.update(more)
+        write_json(path, result)
+        return code
+
+    if not os.path.isdir(deck):
+        return finish("failed", 2, error="%s is not a folder" % deck)
+    python, looked = find_python(args.python)
+    if not python:
+        return finish("missing", 3, missing="python", looked=looked)
+    engine_dir, looked = find_engine(args.engine, python)
+    if engine_dir is None:
+        return finish("missing", 3, missing="engine", looked=looked, python=python)
+
+    # A cache of its own: a render of the stills may run beside this.
+    engine = Engine(python, engine_dir, deck, out, log="clips-engine.log")
+    try:
+        engine.call("open", deadline, deck=deck, cache=os.path.join(out, "cache-clips"))
+        state = engine.call("state", deadline)
+        scenes = state.get("scenes") or []
+        shown = [s for s in scenes if not s.get("hidden")]
+        result["of"] = len(shown)
+        if not shown:
+            return finish("ok", 0)
+        keys = source_keys(deck, scenes + (state.get("unusedScenes") or []))
+        write_json(path, result)
+        # `current` + `ahead` is the show's own way to build: a slide that
+        # fails is skipped and the rest go on, and every finished slide is
+        # reported as it lands.
+        answer = engine.call("present", deadline, current=shown[0].get("name"), ahead=1, height=args.height)
+        if answer.get("ok") is False:
+            return finish("failed", 6, error=clip(answer.get("error"), ERROR_CHARS))
+        while True:
+            try:
+                msg = engine.next_event(deadline)
+            except TimeoutError:
+                try:
+                    engine.call("cancel", time.time() + 5)
+                except Exception:  # noqa: BLE001
+                    pass
+                return finish("partial", 0)
+            if msg.get("event") != "present":
+                continue
+            phase = msg.get("phase")
+            if phase in ("ready", "update"):
+                result["slides"] = built_clips(msg.get("slides") or [], deck, keys)
+                write_json(path, result)
+            elif phase == "failed":
+                result["failed"][msg.get("scene") or ""] = clip(msg.get("error"), 1500)
+                write_json(path, result)
+            elif phase == "built":
+                return finish("ok", 0)
+            elif phase == "cancelled":
+                return finish("partial", 0)
+            elif phase == "error":
+                return finish("failed", 6, error=clip(msg.get("error"), ERROR_CHARS))
+    except TimeoutError:
+        return finish("partial" if result["slides"] else "failed", 4,
+                      error="Manimble's engine did not answer in time.")
+    except EngineClosed:
+        return finish("failed", 5, error="Manimble's engine stopped. " + log_tail(out, name="clips-engine.log"))
+    except RuntimeError as exc:
+        return finish("failed", 6, error=clip(exc, ERROR_CHARS))
+    finally:
+        engine.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command")
@@ -554,11 +746,20 @@ def main():
     r.add_argument("--python", default="", help="a Python that has Manim (default: found)")
     r.add_argument("--engine", default="", help="Manimble's engine folder (default: found)")
     r.add_argument("--deadline", type=float, default=280, help="seconds this run may take")
+    c = sub.add_parser("clips", help="build the show's animations and write clips.json")
+    c.add_argument("--deck", required=True, help="the deck folder (the .py files of the slides)")
+    c.add_argument("--out", required=True, help="where clips.json and the engine's cache go")
+    c.add_argument("--python", default="", help="a Python that has Manim (default: found)")
+    c.add_argument("--engine", default="", help="Manimble's engine folder (default: found)")
+    c.add_argument("--height", type=int, default=720, help="the clips' height: 720, 1080, 1440 or 2160")
+    c.add_argument("--deadline", type=float, default=560, help="seconds this run may take")
     args = parser.parse_args()
-    if args.command != "render":
-        parser.print_help()
-        return 2
-    return render(args)
+    if args.command == "render":
+        return render(args)
+    if args.command == "clips":
+        return clips(args)
+    parser.print_help()
+    return 2
 
 
 if __name__ == "__main__":

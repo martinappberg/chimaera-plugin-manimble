@@ -6,7 +6,7 @@ use chimaera_plugin_api::{
     host, platform, Context, Event, JobEnd, Level, Plugin, ToolDef, ToolResult,
 };
 
-use crate::deck::{self, Manifest};
+use crate::deck::{self, Clips, Manifest};
 use crate::view;
 
 pub struct Manimble;
@@ -103,6 +103,18 @@ fn manifest(cx: &Context, dir: &str) -> Option<Manifest> {
     let path = format!("{}/deck.json", deck::key(dir));
     let bytes = platform::output_read(cx, &path, 0, MANIFEST_MAX).ok()?;
     Manifest::parse(&bytes)
+}
+
+fn clips(cx: &Context, dir: &str) -> Option<Clips> {
+    let path = format!("{}/clips.json", deck::key(dir));
+    let bytes = platform::output_read(cx, &path, 0, MANIFEST_MAX).ok()?;
+    Clips::parse(&bytes)
+}
+
+/// The file Manimble's show build rewrites as each slide's animation
+/// lands: watched, so the screen counts along while a job builds.
+fn clips_stamp(dir: &str) -> String {
+    deck::join(dir, "slides/.manimble-built.json")
 }
 
 fn ago(ms: u64) -> Option<String> {
@@ -231,6 +243,140 @@ fn start_render(cx: &Context, dir: &str, by: &str, force: bool) -> Result<Start,
     }
 }
 
+/// How many times one press of Animate may start the job again after its
+/// time limit, while each round builds more.
+const CLIP_ROUNDS: u64 = 6;
+
+/// Build the show's animations (Manimble's own show build), unless a job
+/// is at it already. `round` counts the jobs one press has started.
+fn start_clips(cx: &Context, dir: &str, round: u64) -> Result<(), String> {
+    let d = deck_state(cx, dir);
+    if let Some(job) = d["clips_job"].as_str() {
+        if platform::job_status(cx, job)["state"] != "done" {
+            return Ok(());
+        }
+        finish_clips(cx, dir, job);
+        if deck_state(cx, dir)["clips_job"].is_string() {
+            return Ok(());
+        }
+    }
+    let roots = platform::roots(cx);
+    let key = deck::key(dir);
+    platform::output_write(cx, DRIVER_PATH, DRIVER.as_bytes())?;
+    let wall: u64 = 600;
+    let mut args = vec![
+        absolute(&roots.output, DRIVER_PATH),
+        "clips".to_string(),
+        "--deck".to_string(),
+        absolute(&roots.workspace, dir),
+        "--out".to_string(),
+        absolute(&roots.output, &key),
+        "--deadline".to_string(),
+        (wall - 30).to_string(),
+    ];
+    for (flag, setting) in [("--python", "python"), ("--engine", "engine")] {
+        let value = setting_text(cx, setting);
+        if !value.is_empty() {
+            args.push(flag.to_string());
+            args.push(value);
+        }
+    }
+    let spec = json!({
+        "program": "python3",
+        "args": args,
+        "cwd": "output:",
+        "label": format!("Animating {}", if dir.is_empty() { "the deck" } else { dir }),
+        "priority": if round == 0 { "user" } else { "background" },
+        "wall_s": wall,
+    });
+    let built = clips(cx, dir).map_or(0, |c| c.slides.len());
+    // Pictures from before slides carried their code's key can't be matched
+    // with animations: render them again beside this.
+    if manifest(cx, dir).is_some_and(|m| m.slides.iter().any(|s| s.src.is_empty())) {
+        let _ = start_render(cx, dir, "background", true);
+    }
+    match platform::job_start(cx, &spec) {
+        Ok(job) => {
+            edit_map(cx, "jobs", &job, 32, |o| {
+                o.insert("deck".into(), json!(dir));
+                o.insert("kind".into(), json!("clips"));
+            });
+            set_deck(cx, dir, |o| {
+                o.insert("clips_job".into(), json!(job));
+                o.insert("clips_started".into(), json!(host::now_ms()));
+                o.insert("clips_round".into(), json!(round));
+                o.insert("clips_had".into(), json!(built));
+                o.remove("clips_error");
+            });
+            watch(cx);
+            for view in ["deck", "slides"] {
+                platform::invalidate(cx, view);
+            }
+            Ok(())
+        }
+        Err(err) => {
+            set_deck(cx, dir, |o| {
+                o.insert("clips_error".into(), json!(err));
+            });
+            Err(err)
+        }
+    }
+}
+
+/// An animations job ended: say what went wrong if it gave nothing, go on
+/// if the time limit came first and it was getting somewhere, draw again.
+fn finish_clips(cx: &Context, dir: &str, job: &str) {
+    let d = deck_state(cx, dir);
+    if d["clips_job"].as_str() != Some(job) {
+        return;
+    }
+    let status = platform::job_status(cx, job);
+    let started = d["clips_started"].as_u64().unwrap_or(0);
+    let c = clips(cx, dir).filter(|c| c.at + 2_000 >= started);
+    let built = c.as_ref().map_or(0, |c| c.slides.len());
+    let unfinished = status["timed_out"] == true
+        || c.as_ref()
+            .is_some_and(|c| matches!(c.state.as_str(), "partial" | "building"));
+    let round = d["clips_round"].as_u64().unwrap_or(0);
+    let again =
+        unfinished && built as u64 > d["clips_had"].as_u64().unwrap_or(0) && round < CLIP_ROUNDS;
+    let error = match &c {
+        Some(c) if matches!(c.state.as_str(), "failed" | "missing") => {
+            Some(if c.error.is_empty() {
+                "Manimble's engine or a Python with Manim wasn't found.".to_string()
+            } else {
+                c.error.clone()
+            })
+        }
+        Some(_) if unfinished && !again => Some(
+            "The animations ran past their time limit. Animate again: what is built is kept."
+                .to_string(),
+        ),
+        Some(_) => None,
+        None => {
+            let words = last_words(cx, job);
+            Some(if words.is_empty() {
+                "The animations job stopped without saying why.".to_string()
+            } else {
+                words
+            })
+        }
+    };
+    set_deck(cx, dir, |o| {
+        o.remove("clips_job");
+        match &error {
+            Some(e) => o.insert("clips_error".into(), json!(e)),
+            None => o.remove("clips_error"),
+        };
+    });
+    if again {
+        let _ = start_clips(cx, dir, round + 1);
+    }
+    for view in ["deck", "slides"] {
+        platform::invalidate(cx, view);
+    }
+}
+
 fn last_words(cx: &Context, job: &str) -> String {
     for file in ["stderr.log", "stdout.log"] {
         let Ok(bytes) = platform::output_read(cx, &format!(".jobs/{job}/{file}"), 0, 64 << 10)
@@ -315,8 +461,14 @@ fn feeds_a_slide(name: &str) -> bool {
 /// file of each known deck that can change a slide, and its project's
 /// pictures. The newest deck first, within the host's 256 paths.
 fn watch(cx: &Context) {
-    let mut paths: Vec<String> = Vec::new();
-    for dir in known_decks(cx) {
+    let decks = known_decks(cx);
+    // While animations build, the stamp their build rewrites.
+    let mut paths: Vec<String> = decks
+        .iter()
+        .filter(|dir| deck_state(cx, dir)["clips_job"].is_string())
+        .map(|dir| clips_stamp(dir))
+        .collect();
+    for dir in decks {
         let assets = deck::join(deck::deck_dir(&dir), "assets");
         let folders = [(dir.clone(), true), (assets, false)];
         for (folder, code) in folders
@@ -360,6 +512,18 @@ fn deck_of_change(cx: &Context, path: &str) -> Option<String> {
 }
 
 fn changed(cx: &Context, path: &str) {
+    // An animation landed: count along.
+    if let Some(dir) = path.strip_suffix("slides/.manimble-built.json") {
+        if known_decks(cx)
+            .iter()
+            .any(|d| d == dir.trim_end_matches('/'))
+        {
+            for view in ["deck", "slides"] {
+                platform::invalidate(cx, view);
+            }
+        }
+        return;
+    }
     let Some(dir) = deck_of_change(cx, path) else {
         return;
     };
@@ -628,6 +792,7 @@ fn file_view(cx: &Context, file: &str) -> Value {
     let key = deck::key(dir);
     let d = deck_state(cx, dir);
     let m = manifest(cx, dir);
+    let c = clips(cx, dir);
     let sel = selection(cx, file);
     view::file(
         &view::Deck {
@@ -638,6 +803,9 @@ fn file_view(cx: &Context, file: &str) -> Value {
             job_error: d["error"].as_str(),
             ago: m.as_ref().and_then(|m| ago(m.at)),
             goto: None,
+            clips: c.as_ref(),
+            animating: d["clips_job"].is_string(),
+            clips_error: d["clips_error"].as_str(),
         },
         &view::Shown {
             file,
@@ -668,6 +836,7 @@ fn overview(cx: &Context) -> Value {
     let key = deck::key(&dir);
     let d = deck_state(cx, &dir);
     let m = manifest(cx, &dir);
+    let c = clips(cx, &dir);
     let goto = get(cx, "goto");
     view::overview(
         Some(&view::Deck {
@@ -680,6 +849,9 @@ fn overview(cx: &Context) -> Value {
             goto: (goto["dir"] == dir.as_str())
                 .then(|| goto["slide"].as_str().zip(goto["n"].as_u64()))
                 .flatten(),
+            clips: c.as_ref(),
+            animating: d["clips_job"].is_string(),
+            clips_error: d["clips_error"].as_str(),
         }),
         &decks,
     )
@@ -802,6 +974,19 @@ impl Plugin for Manimble {
                 }
                 Ok(Some(file_view(&cx, &file)))
             }
+            ("deck", "animate") => {
+                let file = claimed(&payload)?;
+                let _ = start_clips(&cx, deck::deck_dir(&file), 0);
+                Ok(Some(file_view(&cx, &file)))
+            }
+            ("slides", "animate") => {
+                let dir = payload["dir"].as_str().ok_or("which deck?")?;
+                if !known_decks(&cx).iter().any(|d| d == dir) {
+                    return Err("not a deck this plugin has shown".into());
+                }
+                let _ = start_clips(&cx, dir, 0);
+                Ok(Some(overview(&cx)))
+            }
             ("slides", "render") => {
                 let dir = payload["dir"].as_str().ok_or("which deck?")?.to_string();
                 let _ = start_render(&cx, &dir, "user", true);
@@ -841,8 +1026,13 @@ impl Plugin for Manimble {
     fn on_event(cx: Context, event: Event) -> Option<String> {
         match event {
             Event::JobFinished(JobEnd { id, .. }) => {
-                if let Some(dir) = get(&cx, "jobs")[id.as_str()]["deck"].as_str() {
-                    finish(&cx, dir, &id);
+                let job = get(&cx, "jobs")[id.as_str()].clone();
+                if let Some(dir) = job["deck"].as_str() {
+                    if job["kind"] == "clips" {
+                        finish_clips(&cx, dir, &id);
+                    } else {
+                        finish(&cx, dir, &id);
+                    }
                 }
             }
             Event::FileChanged(path) | Event::FileSaved(path) => changed(&cx, &path),

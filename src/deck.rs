@@ -44,6 +44,9 @@ pub struct Slide {
     pub builds: Vec<Build>,
     pub notes: String,
     pub objects: Vec<Object>,
+    /// The driver's key for the code that draws the slide: animations built
+    /// for another key are of older code.
+    pub src: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -61,6 +64,123 @@ pub struct Manifest {
     pub missing: String,
     pub looked: Vec<String>,
     pub engine_version: String,
+}
+
+/// One build's animation: a Manim Slides clip in the deck's `slides/`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Clip {
+    /// The file, relative to the deck folder.
+    pub file: String,
+    /// A video (the other kind is a picture: nothing to play).
+    pub video: bool,
+    pub looped: bool,
+    /// The show moves on by itself when it ends.
+    pub auto: bool,
+    pub rate: f64,
+}
+
+/// One slide's clips, and the key of the code they were built from.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SlideClips {
+    pub name: String,
+    pub src: String,
+    pub clips: Vec<Clip>,
+}
+
+/// What the clips job wrote (`clips.json`): the animations built so far.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Clips {
+    /// `building`, `ok`, `partial` (the time limit came first), `missing`
+    /// or `failed`.
+    pub state: String,
+    pub at: u64,
+    /// How many slides the show has.
+    pub of: usize,
+    pub slides: Vec<SlideClips>,
+    /// Slides whose animation did not build, with the build's last words.
+    pub failed: Vec<(String, String)>,
+    pub error: String,
+}
+
+impl Clips {
+    pub fn parse(bytes: &[u8]) -> Option<Clips> {
+        let v: Value = chimaera_plugin_api::serde_json::from_slice(bytes).ok()?;
+        if v["v"].as_u64() != Some(1) || !v["state"].is_string() {
+            return None;
+        }
+        let slides = v["slides"]
+            .as_object()
+            .map(|all| {
+                all.iter()
+                    .map(|(name, s)| SlideClips {
+                        name: name.clone(),
+                        src: text(s, "src"),
+                        clips: s["clips"]
+                            .as_array()
+                            .map(|all| all.iter().map(one_clip).collect())
+                            .unwrap_or_default(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let failed = v["failed"]
+            .as_object()
+            .map(|all| {
+                all.iter()
+                    .map(|(name, why)| (name.clone(), why.as_str().unwrap_or("").to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(Clips {
+            state: text(&v, "state"),
+            at: number(&v, "at"),
+            of: number(&v, "of") as usize,
+            slides,
+            failed,
+            error: text(&v, "error"),
+        })
+    }
+
+    /// This slide's clips, while they are still its animation: built from
+    /// the code it has now, one for each of its builds.
+    pub fn of_slide(&self, s: &Slide) -> Option<&[Clip]> {
+        let mine = self.slides.iter().find(|c| c.name == s.name)?;
+        (!s.src.is_empty()
+            && mine.src == s.src
+            && !mine.clips.is_empty()
+            && mine.clips.len() == s.builds.len())
+        .then_some(mine.clips.as_slice())
+    }
+
+    /// Why this slide has no animation, when its build failed.
+    pub fn failure(&self, name: &str) -> Option<&str> {
+        self.failed
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, why)| why.as_str())
+    }
+}
+
+fn one_clip(v: &Value) -> Clip {
+    let file = text(v, "file");
+    // A clip lives in the deck folder; anything else is not ours to show.
+    let inside = !file.is_empty() && !file.starts_with('/') && !file.split('/').any(|p| p == "..");
+    Clip {
+        video: inside && v["kind"] == "video",
+        file: if inside { file } else { String::new() },
+        looped: v["loop"] == true,
+        auto: v["auto"] == true,
+        rate: v["rate"].as_f64().filter(|r| *r > 0.0).unwrap_or(1.0),
+    }
+}
+
+impl Manifest {
+    /// The slides a show plays: in `order.txt`, not hidden, rendering.
+    pub fn played(&self) -> impl Iterator<Item = &Slide> {
+        self.slides
+            .iter()
+            .filter(|s| s.shown && !s.hidden && !s.builds.is_empty() && s.error.is_empty())
+    }
 }
 
 fn text(v: &Value, key: &str) -> String {
@@ -213,6 +333,7 @@ fn slide(v: &Value) -> Slide {
         builds,
         notes: text(v, "notes"),
         objects,
+        src: text(v, "src"),
     }
 }
 
@@ -559,6 +680,46 @@ mod tests {
         assert!(
             text.contains("text \"hello\" — talk/deck/slides.py:8 — box 560,268 161×58"),
             "{text}"
+        );
+    }
+
+    #[test]
+    fn clips_are_a_slides_only_while_they_match_it() {
+        let mut m = manifest();
+        m.slides[1].src = "k".into();
+        let c = Clips::parse(
+            json!({"v": 1, "state": "partial", "at": 7, "of": 3,
+                "slides": {"Method": {"src": "k", "clips": [
+                    {"file": "slides/files/Method/1.mp4", "kind": "video"},
+                    {"file": "../../etc/passwd", "kind": "video"},
+                    {"file": "slides/files/Method/3.png", "kind": "image", "auto": true, "rate": 2.0}]}},
+                "failed": {"Broken": "boom"}})
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+        let clips = c
+            .of_slide(&m.slides[1])
+            .expect("three clips for three builds");
+        assert!(clips[0].video && clips[0].rate == 1.0);
+        // A path out of the deck is no clip; a picture is nothing to play.
+        assert!(!clips[1].video && clips[1].file.is_empty());
+        assert!(!clips[2].video && clips[2].auto && clips[2].rate == 2.0);
+        assert_eq!(c.failure("Broken"), Some("boom"));
+        // Another key (the code changed), or another number of builds.
+        m.slides[1].src = "k2".into();
+        assert!(c.of_slide(&m.slides[1]).is_none());
+        m.slides[1].src = "k".into();
+        m.slides[1].builds.pop();
+        assert!(c.of_slide(&m.slides[1]).is_none());
+        assert!(Clips::parse(b"{}").is_none());
+        // The show plays what is in order.txt, not hidden, and renders.
+        assert_eq!(
+            manifest()
+                .played()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>(),
+            ["Title"]
         );
     }
 }

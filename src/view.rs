@@ -4,7 +4,7 @@
 use chimaera_plugin_api::serde_json::{json, Value};
 use chimaera_plugin_api::ui;
 
-use crate::deck::{self, Manifest, Slide};
+use crate::deck::{self, Clips, Manifest, Slide};
 
 /// Speaker notes one screen carries, in bytes (a screen is at most 256 KiB,
 /// and the slides' pictures and places need their share).
@@ -26,6 +26,26 @@ pub struct Deck<'a> {
     /// The slide someone asked to see (its name), and a number that changes
     /// each time they ask: the viewer goes there again on a new number.
     pub goto: Option<(&'a str, u64)>,
+    /// The animations built so far.
+    pub clips: Option<&'a Clips>,
+    /// An animations job is running.
+    pub animating: bool,
+    /// Why the last animations job gave nothing.
+    pub clips_error: Option<&'a str>,
+}
+
+impl Deck<'_> {
+    /// How many of the show's slides have their animation, and how many
+    /// slides the show plays.
+    fn animated(&self) -> (usize, usize) {
+        let Some(m) = self.manifest else {
+            return (0, 0);
+        };
+        let have = self.clips.map_or(0, |c| {
+            m.played().filter(|s| c.of_slide(s).is_some()).count()
+        });
+        (have, m.played().count())
+    }
 }
 
 /// The file view's own state: which file, and which side of it.
@@ -64,6 +84,57 @@ fn status(d: &Deck) -> Value {
         node["detail"] = json!(ago);
     }
     node
+}
+
+/// The way to the show's animations: a button while slides lack theirs,
+/// the count while they build, nothing once every slide has its own.
+fn animate(d: &Deck, payload: Value) -> Option<Value> {
+    let (have, of) = d.animated();
+    if of == 0 {
+        return None;
+    }
+    if d.animating {
+        return Some(json!({"type": "status", "state": "busy",
+            "text": format!("Animating · {have} of {of}")}));
+    }
+    (have < of).then(|| {
+        json!({"type": "button", "label": "Animate", "action": "animate", "icon": "play",
+            "payload": payload,
+            "title": "Build the animations the show plays. Manimble's own show build: it writes slides/ in the deck and media/ beside it, as presenting in Manimble does."})
+    })
+}
+
+/// What is wrong with the animations, with what to do.
+fn clip_notices(d: &Deck) -> Vec<Value> {
+    let mut out = Vec::new();
+    if let Some(err) = d.clips_error {
+        out.push(json!({"type": "callout", "tone": "bad",
+            "title": "The animations couldn't be built", "text": err}));
+    }
+    let (Some(m), Some(c), false) = (d.manifest, d.clips, d.animating) else {
+        return out;
+    };
+    // A slide whose animation failed and that still has none: it plays as
+    // its pictures.
+    let failed: Vec<(&str, &str)> = m
+        .played()
+        .filter(|s| c.of_slide(s).is_none())
+        .filter_map(|s| c.failure(&s.name).map(|why| (s.name.as_str(), why)))
+        .collect();
+    if let Some((name, why)) = failed.first() {
+        let last = why
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("");
+        let title = match failed.len() {
+            1 => format!("No animation for {name}"),
+            n => format!("No animation for {name} and {} more", n - 1),
+        };
+        out.push(json!({"type": "callout", "tone": "warn", "title": title,
+            "text": format!("The show plays its pictures instead. {last}")}));
+    }
+    out
 }
 
 /// What is wrong with the deck as a whole, with its fix.
@@ -151,13 +222,28 @@ fn deck_node(d: &Deck, m: &Manifest, start: Option<&str>) -> Value {
         .slides
         .iter()
         .map(|s| {
+            let clips = d.clips.and_then(|c| c.of_slide(s));
             let builds: Vec<Value> = s
                 .builds
                 .iter()
-                .map(|b| {
+                .enumerate()
+                .map(|(i, b)| {
                     let mut build = json!({"src": picture(d.key, &b.png)});
                     if !b.notes.is_empty() {
                         build["notes"] = json!(fit(&b.notes));
+                    }
+                    if let Some(c) = clips.and_then(|all| all.get(i)).filter(|c| c.video) {
+                        let mut clip = json!({"src": deck::join(d.dir, &c.file)});
+                        if c.looped {
+                            clip["loop"] = json!(true);
+                        }
+                        if c.auto {
+                            clip["auto"] = json!(true);
+                        }
+                        if c.rate != 1.0 {
+                            clip["rate"] = json!(c.rate);
+                        }
+                        build["clip"] = clip;
                     }
                     build
                 })
@@ -213,6 +299,12 @@ fn ask_agent(d: &Deck, slide: Option<&Slide>) -> Value {
            "payload": payload, "title": "Point an agent at this slide's code"})
 }
 
+/// The bar's right side: the way to the animations (when there is one),
+/// then the two that are always there.
+fn actions(animate: Option<Value>, ask: Value, render: Value) -> Vec<Value> {
+    animate.into_iter().chain([ask, render]).collect()
+}
+
 /// A deck file: its code beside the slides it makes.
 pub fn file(d: &Deck, shown: &Shown) -> Value {
     let deck = d.manifest.filter(|m| !m.slides.is_empty());
@@ -234,16 +326,18 @@ pub fn file(d: &Deck, shown: &Shown) -> Value {
              ]},
             status(d),
         ]},
-        {"type": "row", "children": [
+        {"type": "row", "children": actions(
+            animate(d, json!({"file": shown.file})),
             ask_agent(d, slide),
-            {"type": "button", "label": "Render", "action": "render", "icon": "refresh",
+            json!({"type": "button", "label": "Render", "action": "render", "icon": "refresh",
              "payload": {"file": shown.file}, "disabled": d.rendering,
-             "title": "Render the deck again"},
-        ]},
+             "title": "Render the deck again"}),
+        )},
     ]});
     let editor = json!({"type": "editor", "path": shown.file});
     let mut children = vec![bar];
     children.extend(deck_notices(d));
+    children.extend(clip_notices(d));
     if mode == "code" {
         children.push(editor);
         return ui::tree(ui::stack(children));
@@ -295,14 +389,16 @@ pub fn overview(d: Option<&Deck>, decks: &[String]) -> Value {
     head_left.push(status(d));
     let head = json!({"type": "row", "align": "between", "children": [
         {"type": "row", "children": head_left},
-        {"type": "row", "children": [
+        {"type": "row", "children": actions(
+            animate(d, json!({"dir": d.dir})),
             ask_agent(d, None),
-            {"type": "button", "label": "Render", "action": "render", "icon": "refresh",
-             "payload": {"dir": d.dir}, "disabled": d.rendering, "title": "Render the deck again"},
-        ]},
+            json!({"type": "button", "label": "Render", "action": "render", "icon": "refresh",
+             "payload": {"dir": d.dir}, "disabled": d.rendering, "title": "Render the deck again"}),
+        )},
     ]});
     let mut children = vec![head];
     children.extend(deck_notices(d));
+    children.extend(clip_notices(d));
     let Some(m) = d.manifest.filter(|m| !m.slides.is_empty()) else {
         if d.rendering {
             children.push(json!({"type": "progress", "label": "Manimble is rendering the deck"}));
@@ -390,6 +486,9 @@ mod tests {
             job_error: None,
             ago: None,
             goto: None,
+            clips: None,
+            animating: false,
+            clips_error: None,
         }
     }
 
@@ -616,5 +715,95 @@ mod tests {
         let viewer = &all(&tree, "slides")[0];
         assert_eq!(viewer["start"], "Method");
         assert_eq!(viewer["startKey"], 7);
+    }
+
+    /// A deck whose one played slide (`Title`) has code key `k1`.
+    fn keyed() -> Manifest {
+        let mut m = manifest();
+        m.slides[0].src = "k1".into();
+        m
+    }
+
+    fn clips(src: &str, state: &str) -> Clips {
+        Clips::parse(
+            json!({"v": 1, "state": state, "at": 9, "of": 1,
+                "slides": {"Title": {"src": src, "clips": [
+                    {"file": "slides/files/Title/a.mp4", "kind": "video", "loop": true, "rate": 1.0}]}},
+                "failed": {}})
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_slide_plays_the_animation_built_from_the_code_it_has_now() {
+        let m = keyed();
+        let fresh = clips("k1", "ok");
+        let mut d = deck(Some(&m));
+        d.clips = Some(&fresh);
+        let tree = overview(Some(&d), &["talk/deck".into()]);
+        let build = &all(&tree, "slides")[0]["slides"][0]["builds"][0];
+        assert_eq!(build["clip"]["src"], "talk/deck/slides/files/Title/a.mp4");
+        assert_eq!(build["clip"]["loop"], true);
+        assert!(build["clip"]["rate"].is_null());
+        // Every played slide has its animation: nothing left to ask for.
+        assert!(all(&tree, "button")
+            .iter()
+            .all(|b| b["action"] != "animate"));
+
+        // The slide was edited since: its animation is of older code.
+        let old = clips("k0", "ok");
+        d.clips = Some(&old);
+        let tree = overview(Some(&d), &["talk/deck".into()]);
+        assert!(all(&tree, "slides")[0]["slides"][0]["builds"][0]["clip"].is_null());
+        assert!(all(&tree, "button")
+            .iter()
+            .any(|b| b["action"] == "animate"));
+    }
+
+    #[test]
+    fn building_animations_counts_along_and_a_failure_says_so() {
+        let m = keyed();
+        let mut d = deck(Some(&m));
+        d.animating = true;
+        let tree = file(
+            &d,
+            &Shown {
+                file: "talk/deck/slides.py",
+                mode: "split",
+            },
+        );
+        assert!(all(&tree, "status")
+            .iter()
+            .any(|s| s["text"] == "Animating · 0 of 1"));
+        assert!(all(&tree, "button")
+            .iter()
+            .all(|b| b["action"] != "animate"));
+
+        let failed = Clips::parse(
+            json!({"v": 1, "state": "ok", "at": 9, "of": 1, "slides": {},
+                "failed": {"Title": "Building Title failed:\nNameError: name 'Txt' is not defined"}})
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+        d.animating = false;
+        d.clips = Some(&failed);
+        let tree = file(
+            &d,
+            &Shown {
+                file: "talk/deck/slides.py",
+                mode: "split",
+            },
+        );
+        let note = all(&tree, "callout")
+            .into_iter()
+            .find(|c| c["title"] == "No animation for Title")
+            .expect("a callout about the slide");
+        assert!(note["text"]
+            .as_str()
+            .unwrap()
+            .ends_with("name 'Txt' is not defined"));
     }
 }

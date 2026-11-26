@@ -10,6 +10,7 @@ A Manimble deck is a Manim Slides project: a folder of Python (usually `<project
 - Only `self.play(...)` and `self.wait(...)` record frames. Add objects before a build's last `play` or `wait`; a build that only adds objects ends with `self.wait(0.1)`.
 - The frame is about 14.2 × 8 units centred on the origin (1280 × 720 pixels). Keep everything at least 0.3 units inside the edge.
 - Code runs with the deck folder as the working directory.
+- `slides/` inside the deck and `media/` beside it are build products (the show's animation clips): never edit them, and leave building them to the person (Animate in Chimaera, Present in Manimble).
 
 ## Write code that stays editable on the canvas
 
