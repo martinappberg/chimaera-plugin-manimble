@@ -184,7 +184,7 @@ class EngineClosed(Exception):
 class Engine:
     """The JSON-lines client: one request at a time, events counted."""
 
-    def __init__(self, python, engine, deck, out, log="engine.log"):
+    def __init__(self, python, engine, deck, out, log="engine.log", workers=None):
         env = dict(os.environ)
         if engine:
             env["PYTHONPATH"] = engine + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
@@ -192,12 +192,13 @@ class Engine:
         env["PYTHONUNBUFFERED"] = "1"
         # The deck folder is the user's: no __pycache__ beside their slides.
         env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env["CHIMAERA_MANIMBLE_WORKERS"] = str(render_workers() if workers is None else workers)
         extra = [os.path.dirname(python)] + [os.path.expanduser(p) for p in EXTRA_PATH]
         path = env.get("PATH", "/usr/bin:/bin").split(os.pathsep)
         env["PATH"] = os.pathsep.join(path + [p for p in extra if os.path.isdir(p) and p not in path])
         self.log = open(os.path.join(out, log), "w")
         self.proc = subprocess.Popen(
-            [python, "-u", "-m", "manimble.rpc"],
+            [python, "-u", os.path.abspath(__file__), "_engine"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=self.log,
@@ -253,6 +254,46 @@ class Engine:
             if "error" in msg:
                 raise RuntimeError(str(msg["error"]))
             return msg.get("result") or {}
+
+    def call_all(self, cmd, deadline, many):
+        """`call` for each of `many` (argument dicts), sent at once: the
+        engine answers on its own threads. Each answer is its result or the
+        exception `call` would have raised for it (TimeoutError and
+        EngineClosed are raised for the whole lot)."""
+        ids = []
+        try:
+            for args in many:
+                self.next_id += 1
+                ids.append(self.next_id)
+                self.proc.stdin.write(json.dumps(dict(args, id=self.next_id, cmd=cmd)) + "\n")
+            self.proc.stdin.flush()
+        except (OSError, ValueError):
+            raise EngineClosed()
+        waiting = set(ids)
+        got = {}
+        while waiting:
+            left = deadline - time.time()
+            if left <= 0:
+                raise TimeoutError(cmd)
+            try:
+                line = self.lines.get(timeout=left)
+            except queue.Empty:
+                raise TimeoutError(cmd)
+            if line is None:
+                raise EngineClosed()
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if msg.get("event") == "rendered":
+                self.rendered += 1
+            if msg.get("id") not in waiting:
+                if msg.get("event"):
+                    self.events.append(msg)
+                continue
+            waiting.discard(msg["id"])
+            got[msg["id"]] = RuntimeError(str(msg["error"])) if "error" in msg else (msg.get("result") or {})
+        return [got[i] for i in ids]
 
     def next_event(self, deadline):
         """The next thing the engine says unasked. Raises as `call` does."""
@@ -349,8 +390,9 @@ def jpeg_beside(python, png, out):
     return rel(target, out) if os.path.isfile(target) else ""
 
 
-def describe(engine, python, out, summary, shown, deadline):
-    """One slide of the manifest from the engine's summary and scene."""
+def describe(engine, python, out, summary, shown, deadline, scene=None):
+    """One slide of the manifest from the engine's summary and scene (asked
+    here unless `scene` brings it: a result, or the engine's refusal)."""
     slide = {
         "name": summary.get("name") or "",
         "file": summary.get("file") or "",
@@ -363,7 +405,10 @@ def describe(engine, python, out, summary, shown, deadline):
         "objects": [],
     }
     try:
-        scene = engine.call("scene", deadline, name=slide["name"])
+        if scene is None:
+            scene = engine.call("scene", deadline, name=slide["name"])
+        if isinstance(scene, Exception):
+            raise scene
     except RuntimeError as exc:
         slide["status"] = "error"
         slide["error"] = clip(exc, ERROR_CHARS)
@@ -482,17 +527,27 @@ def render(args):
             timed_out = True
         late = time.time() + 6 if timed_out else deadline
         state = engine.call("state", late)
-        for summary in state.get("scenes") or []:
-            if timed_out and summary.get("status") != "ready":
+        shown = state.get("scenes") or []
+        asked = [s for s in shown if not (timed_out and s.get("status") != "ready")]
+        # Every slide's scene at once: one at a time was most of a warm render.
+        answers = engine.call_all("scene", deadline, [{"name": s.get("name") or ""} for s in asked])
+        scenes = dict(zip((id(s) for s in asked), answers))
+        for summary in shown:
+            if id(summary) not in scenes:
                 manifest["slides"].append(dict(summary, shown=True, builds=[], objects=[], notes=""))
                 continue
-            manifest["slides"].append(describe(engine, python, out, summary, True, deadline))
-        for i, summary in enumerate(state.get("unusedScenes") or []):
-            if timed_out or i >= UNUSED_RENDERED or time.time() > deadline - 10:
-                manifest["slides"].append(dict(summary, shown=False, builds=[], objects=[], notes=""))
-                continue
-            manifest["slides"].append(describe(engine, python, out, summary, False, deadline))
+            manifest["slides"].append(describe(engine, python, out, summary, True, deadline, scenes[id(summary)]))
         keys = source_keys(deck, (state.get("scenes") or []) + (state.get("unusedScenes") or []))
+        unused = state.get("unusedScenes") or []
+        ask = [s for i, s in enumerate(unused)
+               if not (timed_out or i >= UNUSED_RENDERED or time.time() > deadline - 10)]
+        answers = engine.call_all("scene", deadline, [{"name": s.get("name") or ""} for s in ask]) if ask else []
+        asked_unused = dict(zip((id(s) for s in ask), answers))
+        for summary in unused:
+            if id(summary) in asked_unused:
+                manifest["slides"].append(describe(engine, python, out, summary, False, deadline, asked_unused[id(summary)]))
+            else:
+                manifest["slides"].append(dict(summary, shown=False, builds=[], objects=[], notes=""))
         for slide in manifest["slides"]:
             keep_last_good(slide, before)
             slide["src"] = keys.get(slide.get("name") or "", "")
@@ -658,6 +713,7 @@ def built_clips(pages, deck, keys):
     return out
 
 
+
 def clips(args):
     started = time.time()
     deadline = started + max(30, args.deadline)
@@ -684,8 +740,9 @@ def clips(args):
     if engine_dir is None:
         return finish("missing", 3, missing="engine", looked=looked, python=python)
 
-    # A cache of its own: a render of the stills may run beside this.
-    engine = Engine(python, engine_dir, deck, out, log="clips-engine.log")
+    # A cache of its own: a render of the stills may run beside this. One
+    # background worker, as the engine ships: the builds take every core.
+    engine = Engine(python, engine_dir, deck, out, log="clips-engine.log", workers=1)
     try:
         engine.call("open", deadline, deck=deck, cache=os.path.join(out, "cache-clips"))
         state = engine.call("state", deadline)
@@ -737,7 +794,133 @@ def clips(args):
         engine.close()
 
 
+# --- the engine, wider -----------------------------------------------------------
+
+def render_workers():
+    """Background workers for the stills. Manimble's engine renders on one
+    background process (plus the one it keeps for edits); a deck's first
+    render waited on slides one or two at a time on a machine with many
+    cores. Each worker is a Python with Manim loaded (~200-250 MB while it
+    renders), started only when it has a slide to render: at most one per
+    two cores and per 4 GB of memory."""
+    cpus = os.cpu_count() or 2
+    return max(1, min(5, cpus // 2, memory_gb() // 4))
+
+
+def memory_gb():
+    """This machine's memory in whole GB (8 when it can't be told)."""
+    try:
+        if sys.platform == "darwin":
+            out = subprocess.check_output(["sysctl", "-n", "hw.memsize"], stderr=subprocess.DEVNULL, timeout=5)
+            return int(out.strip()) >> 30
+        return (os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")) >> 30
+    except (OSError, ValueError, subprocess.SubprocessError, AttributeError):
+        return 8
+
+
+def widen_engine(core, workers):
+    """More background workers for the stills in Manimble's engine, made
+    from its own parts: `_loop` pulls the next queued slide and renders it
+    on `render_worker`, so each extra loop runs with a worker of its own
+    behind that name. Anything missing (an engine that changed) leaves the
+    engine as it is."""
+    needed = ("WorkerProc", "Manimble")
+    if not all(hasattr(core, n) for n in needed):
+        return
+    M = core.Manimble
+    if not all(hasattr(M, n) for n in ("__init__", "_loop", "close")):
+        return
+    local = threading.local()
+
+    class Current(object):
+        """`render_worker` as the running loop's own worker."""
+
+        def __init__(self, default):
+            object.__setattr__(self, "_default", default)
+
+        def _now(self):
+            return getattr(local, "worker", None) or object.__getattribute__(self, "_default")
+
+        def __getattr__(self, name):
+            return getattr(self._now(), name)
+
+        def __setattr__(self, name, value):
+            setattr(self._now(), name, value)
+
+    init, close = M.__init__, M.close
+    restart = getattr(M, "_restart_workers", None)
+
+    def __init__(self, *a, **k):
+        init(self, *a, **k)
+        # The engine loads its kept renders only for the show's slides, so a
+        # slide outside order.txt was rendered again on every ask. Its record
+        # is checked as any other (the code's key, every file it read).
+        try:
+            shown = set(s["name"] for s in self.scenes)
+            for s in self.all_scenes:
+                if s["name"] not in shown:
+                    self._load_disk(s["name"])
+        except Exception:  # noqa: BLE001 - rendered on ask, as before
+            pass
+        if workers <= 1:
+            return
+        try:
+            first = self.render_worker
+            media = os.path.dirname(first.media_dir)
+            extra = [core.WorkerProc(self.python, self.deck, "background-%d" % (i + 2), core.Path(media))
+                     for i in range(workers - 1)]
+        except Exception:  # noqa: BLE001 - the engine's own single worker stays
+            return
+        self._chimaera_workers = extra
+        self.render_worker = Current(first)
+
+        def loop(w):
+            local.worker = w
+            self._loop()
+
+        for w in extra:
+            threading.Thread(target=loop, args=(w,), daemon=True).start()
+
+    def close_all(self):
+        try:
+            close(self)
+        finally:
+            for w in getattr(self, "_chimaera_workers", ()):
+                try:
+                    w.close()
+                except Exception:  # noqa: BLE001
+                    pass
+
+    M.__init__ = __init__
+    M.close = close_all
+    if restart is not None:
+        # manim reads manim.cfg once per worker: a changed one restarts them all.
+        def restart_all(self):
+            restart(self)
+            for w in getattr(self, "_chimaera_workers", ()):
+                w.restart()
+
+        M._restart_workers = restart_all
+
+
+def run_engine():
+    """`python driver.py _engine`: Manimble's JSON-lines engine, widened."""
+    import runpy
+
+    try:
+        import manimble.core as core
+
+        widen_engine(core, int(os.environ.get("CHIMAERA_MANIMBLE_WORKERS") or 1))
+    except Exception as exc:  # noqa: BLE001 - the engine as Manimble ships it
+        sys.stderr.write("chimaera: engine left as shipped: %r\n" % (exc,))
+    runpy.run_module("manimble.rpc", run_name="__main__", alter_sys=True)
+    return 0
+
+
 def main():
+    if sys.argv[1:2] == ["_engine"]:
+        del sys.argv[1]
+        return run_engine()
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command")
     r = sub.add_parser("render", help="render a deck's slides and write deck.json")

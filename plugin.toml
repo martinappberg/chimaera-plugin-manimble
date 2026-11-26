@@ -75,6 +75,14 @@ label = "Time limit (seconds)"
 description = "A render that runs longer is stopped; what it finished is kept."
 scope = "host"
 
+[[settings]]
+key = "animation_resolution"
+type = "enum"
+options = ["720p", "1080p", "1440p", "4K"]
+default = "720p"
+label = "Animation resolution"
+description = "The size Animate builds the show's animations at. Higher looks sharper on a big screen and takes longer to build; each size is built once and kept. The slide pictures follow the deck's manim.cfg (pixel_width, pixel_height)."
+
 [recommends]
 summary = "Manimble's own skills teach claude and codex to write slides that stay editable on Manimble's canvas, start a deck from an outline, and import or export one. Optional: the slides and tools here work without them."
 

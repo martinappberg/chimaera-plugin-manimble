@@ -143,6 +143,17 @@ fn ago(ms: u64) -> Option<String> {
     })
 }
 
+/// The Animation resolution setting as the engine's frame height (720,
+/// 1080, 1440 or 2160); anything else is the engine's own default.
+fn clip_height(setting: &str) -> u32 {
+    match setting {
+        "1080p" => 1080,
+        "1440p" => 1440,
+        "4K" => 2160,
+        _ => 720,
+    }
+}
+
 fn setting_text(cx: &Context, key: &str) -> String {
     platform::setting(cx, key)
         .as_ref()
@@ -293,6 +304,8 @@ fn start_clips(cx: &Context, dir: &str, round: u64) -> Result<(), String> {
             args.push(value);
         }
     }
+    args.push("--height".to_string());
+    args.push(clip_height(&setting_text(cx, "animation_resolution")).to_string());
     let spec = json!({
         "program": "python3",
         "args": args,
@@ -1096,6 +1109,17 @@ mod tests {
         assert!(INSTRUCTIONS.len() < 1200, "{}", INSTRUCTIONS.len());
         assert!(GUIDE.len() < 16 << 10);
         assert!(DRIVER.contains("manimble.rpc"));
+    }
+
+    #[test]
+    fn animation_resolution_is_the_engines_frame_height() {
+        assert_eq!(clip_height("720p"), 720);
+        assert_eq!(clip_height("1080p"), 1080);
+        assert_eq!(clip_height("1440p"), 1440);
+        assert_eq!(clip_height("4K"), 2160);
+        // An unset or unknown value is the engine's default.
+        assert_eq!(clip_height(""), 720);
+        assert_eq!(clip_height("8K"), 720);
     }
 
     #[test]
