@@ -1,0 +1,22 @@
+[package]
+name = "chimaera-plugin-manimble"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/martinappberg/chimaera-plugin-manimble"
+description = "Manimble for Chimaera: decks open as slides beside their code, and agents see every slide they write."
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# The chimaera:plugin WIT world (API 0.2) and its Rust bindings, from the
+# daemon's repository, pinned to a commit so a release is reproducible.
+chimaera-plugin-api = { git = "https://github.com/martinappberg/chimaera.git", rev = "a31a8f4e5f625a299ddcac7721b734c7ee65f8b9" }
+
+[profile.release]
+lto = true
+strip = true
+codegen-units = 1
+opt-level = "s"

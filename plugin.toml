@@ -1,0 +1,88 @@
+id = "manimble"
+name = "Manimble"
+version = "0.1.0"
+summary = "Manimble decks open as slides beside their code, and agents see every slide they write."
+description = "A Manimble deck is a folder of Python: one Manim Slides class per slide. With this plugin a deck's files open with their rendered slides beside the code, every build of every slide, redrawn seconds after you or an agent save; a slide that fails says where; and manimble_slides shows an agent the same pictures, so it checks its own work. The pictures come from Manimble's own engine, run by the one program this plugin starts (python3): the Manimble app installed on this computer, or the engine and Python you point it at. Your deck is only read; renders stay in the plugin's own folder."
+homepage = "https://github.com/martinappberg/chimaera-plugin-manimble"
+api = "0.2"
+
+[access]
+files = "read"
+
+[provides]
+mcp_tools = ["manimble_slides", "manimble_guide"]
+events = ["file-saved", "file-changed", "job-finished", "settings-changed"]
+
+[adds]
+ui = ["A deck's slides beside its code, every build, redrawn as it changes · a Manimble tab with the whole show"]
+agents = ["manimble_slides shows an agent its slides and what fails to render · manimble_guide"]
+
+[[views]]
+id = "deck"
+title = "Slides"
+slot = "file"
+
+[[views]]
+id = "slides"
+title = "Manimble"
+slot = "tab"
+
+# A Manimble project keeps its deck in `<project>/deck/`: the slide files and
+# order.txt (the show's order).
+[[files]]
+match = ["**/deck/*.py", "**/deck/order.txt"]
+view = "deck"
+label = "Manimble slides"
+debounce_ms = 400
+
+[[programs]]
+name = "python3"
+version = ["--version"]
+also = ["~/Library/Application Support/Manimble/python/bin"]
+
+[[settings]]
+key = "render_on_change"
+type = "bool"
+default = true
+label = "Render when the deck changes"
+description = "While a deck's slides are open, render them again when you or an agent change its files."
+
+[[settings]]
+key = "python"
+type = "string"
+default = ""
+label = "Python with Manim"
+description = "Leave empty to use the Manimble app's own Python, or a python3 that has manim. Otherwise the full path of a Python that can import manim."
+scope = "host"
+
+[[settings]]
+key = "engine"
+type = "string"
+default = ""
+label = "Manimble engine"
+description = "Leave empty to use the Manimble app installed on this computer. Otherwise the full path of Manimble's engine folder (a checkout's engine/)."
+scope = "host"
+
+[[settings]]
+key = "timeout_s"
+type = "number"
+default = 300
+min = 60
+max = 600
+label = "Time limit (seconds)"
+description = "A render that runs longer is stopped; what it finished is kept."
+scope = "host"
+
+[recommends]
+summary = "Manimble's own skills teach claude and codex to write slides that stay editable on Manimble's canvas, start a deck from an outline, and import or export one. Optional: the slides and tools here work without them."
+
+[recommends.agent_plugins.claude]
+id = "manimble@manimble"
+marketplace = "pachterlab/Manimble"
+
+[recommends.agent_plugins.codex]
+id = "manimble@manimble"
+marketplace = "pachterlab/Manimble"
+
+[release]
+github = "martinappberg/chimaera-plugin-manimble"
