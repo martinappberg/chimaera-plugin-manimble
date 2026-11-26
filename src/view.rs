@@ -21,11 +21,9 @@ pub struct Deck<'a> {
     pub ago: Option<String>,
 }
 
-/// The file view's own state: which file, which slide and build, which side.
+/// The file view's own state: which file, and which side of it.
 pub struct Shown<'a> {
     pub file: &'a str,
-    pub slide: usize,
-    pub build: usize,
     /// `split`, `code` or `slides`.
     pub mode: &'a str,
 }
@@ -94,122 +92,76 @@ fn deck_notices(d: &Deck) -> Vec<Value> {
     out
 }
 
-fn slide_notice(d: &Deck, s: &Slide) -> Option<Value> {
-    if s.error.is_empty() {
-        return None;
-    }
-    let (file, line, message) = deck::error_place(s, d.dir);
-    let place = format!("{}:{line}", deck::file_name(&file));
-    Some(json!({
-        "type": "callout", "tone": "bad",
-        "title": format!("{} doesn't render", s.name),
-        "text": if s.stale {
-            format!("{message} ({place}). The picture is its last good render.")
-        } else {
-            format!("{message} ({place})")
-        },
-        "actions": [
-            {"type": "button", "label": "Go to line", "action": "open-file",
-             "payload": {"file": file, "line": line}},
-            {"type": "button", "label": "Ask agent", "action": "ask-agent", "icon": "bolt", "tone": "accent",
-             "payload": {"file": file, "line": line,
-                         "text": format!("The slide {} doesn't render: {message}", s.name)}},
-        ],
-    }))
-}
-
-fn option_label(m: &Manifest, index: usize) -> String {
-    let s = &m.slides[index];
-    let mut label = match m.number_of(index) {
-        Some(n) => format!("{n} · {}", s.name),
-        None => format!("{} (unused)", s.name),
-    };
-    if s.hidden {
-        label.push_str(" (hidden)");
-    }
+/// One word beside a slide's title about its state.
+fn tag(s: &Slide) -> Option<&'static str> {
     if !s.error.is_empty() {
-        label.push_str(" — error");
+        Some(if s.stale {
+            "last good render"
+        } else {
+            "doesn't render"
+        })
+    } else if !s.shown {
+        Some("not in the show")
+    } else {
+        None
     }
-    label
 }
 
-/// The row over the picture: step, pick a slide, pick a build, what it is.
-fn controls(d: &Deck, m: &Manifest, shown: &Shown) -> Value {
-    let s = &m.slides[shown.slide];
-    let options: Vec<Value> = (0..m.slides.len())
-        .map(|i| json!({"value": m.slides[i].name, "label": option_label(m, i)}))
+/// The deck in the app's slide viewer: every build of every slide, the
+/// strip, the show (hidden slides skipped) and the presenter's view.
+/// `start` is the slide to open on.
+fn deck_node(d: &Deck, m: &Manifest, start: Option<&str>) -> Value {
+    let slides: Vec<Value> = m
+        .slides
+        .iter()
+        .map(|s| {
+            let builds: Vec<Value> = s
+                .builds
+                .iter()
+                .map(|b| {
+                    let mut build = json!({"src": picture(d.key, &b.png)});
+                    if !b.notes.is_empty() {
+                        build["notes"] = json!(b.notes);
+                    }
+                    build
+                })
+                .collect();
+            let mut slide = json!({
+                "title": s.name,
+                // A slide outside order.txt is never part of the show.
+                "hidden": s.hidden || !s.shown,
+                "file": deck::join(d.dir, &s.file),
+                "line": s.line.max(1),
+                "builds": builds,
+            });
+            if !s.notes.is_empty() {
+                slide["notes"] = json!(s.notes);
+            }
+            if let Some(tag) = tag(s) {
+                slide["tag"] = json!(tag);
+            }
+            slide
+        })
         .collect();
-    let at_start = shown.slide == 0 && shown.build == 0;
-    let at_end = shown.slide + 1 >= m.slides.len() && shown.build + 1 >= s.builds.len();
-    let mut row = vec![
-        json!({"type": "button", "label": "‹", "action": "step", "title": "Previous build or slide",
-               "payload": {"file": shown.file, "by": -1}, "disabled": at_start}),
-        json!({"type": "button", "label": "›", "action": "step", "title": "Next build or slide",
-               "payload": {"file": shown.file, "by": 1}, "disabled": at_end}),
-        json!({"type": "select", "label": "Slide", "name": "slide", "options": options,
-               "value": s.name, "action": "pick", "payload": {"file": shown.file}}),
-    ];
-    if s.builds.len() > 1 {
-        let builds: Vec<Value> = (1..=s.builds.len())
-            .map(|n| json!({"value": n.to_string(), "label": n.to_string(), "title": format!("Build {n} of {}", s.builds.len())}))
-            .collect();
-        row.push(
-            json!({"type": "segmented", "name": "build", "label": "Build", "options": builds,
-                        "value": (shown.build + 1).to_string(), "action": "build",
-                        "payload": {"file": shown.file}}),
-        );
+    let mut node = json!({
+        "type": "slides",
+        "id": d.key,
+        "label": format!("{} slides", deck::title(d.dir)),
+        "width": m.size.0,
+        "height": m.size.1,
+        "slides": slides,
+    });
+    if let Some(start) = start {
+        node["start"] = json!(start);
     }
-    if s.hidden {
-        row.push(json!({"type": "badge", "text": "hidden"}));
-    }
-    if !s.shown {
-        row.push(json!({"type": "badge", "text": "not in the show"}));
-    }
-    // A slide written in another file: one click to its code.
-    if s.file != deck::file_name(shown.file) {
-        row.push(
-            json!({"type": "link", "text": format!("{}:{}", s.file, s.line.max(1)),
-                        "file": deck::join(d.dir, &s.file), "line": s.line.max(1)}),
-        );
-    }
-    json!({"type": "row", "children": row})
+    node
 }
 
-/// The slide itself: its picture first (it takes the pane's height), then
-/// its notes.
-fn stage(d: &Deck, m: &Manifest, shown: &Shown) -> Value {
-    let s = &m.slides[shown.slide];
-    let mut children = Vec::new();
-    match s.builds.get(shown.build).or(s.builds.last()) {
-        Some(b) => children.push(json!({
-            "type": "image", "src": picture(d.key, &b.png),
-            "alt": if s.builds.len() > 1 {
-                format!("{}, build {} of {}", s.name, shown.build + 1, s.builds.len())
-            } else {
-                s.name.clone()
-            },
-        })),
-        None if d.rendering => children.push(json!({"type": "progress", "label": "Manimble is rendering the deck"})),
-        None => children.push(json!({"type": "empty", "title": "No picture",
-            "text": if s.error.is_empty() { "This slide hasn't been rendered." } else { "This slide doesn't render yet." }})),
-    }
-    let build_notes = s.builds.get(shown.build).map_or("", |b| b.notes.as_str());
-    let notes: Vec<&str> = [s.notes.as_str(), build_notes]
-        .into_iter()
-        .filter(|n| !n.trim().is_empty())
-        .collect();
-    if !notes.is_empty() {
-        // One node a paragraph: a text node doesn't keep line breaks.
-        let paragraphs: Vec<Value> = notes
-            .iter()
-            .flat_map(|n| n.split('\n'))
-            .filter(|p| !p.trim().is_empty())
-            .take(40)
-            .map(|p| json!({"type": "text", "text": p.trim()}))
-            .collect();
-        children.push(json!({"type": "section", "title": "Speaker notes", "children": paragraphs}));
-    }
-    json!({"type": "stack", "gap": "small", "children": children})
+/// What fails to render, each with its place and Ask agent: the app's own
+/// problems list, silent while there is nothing to say.
+fn problems(d: &Deck) -> Value {
+    json!({"type": "diagnostics", "key": d.key, "mine": true, "quiet": true, "compact": true,
+           "title": "Doesn't render"})
 }
 
 fn ask_agent(d: &Deck, slide: Option<&Slide>) -> Value {
@@ -224,9 +176,10 @@ fn ask_agent(d: &Deck, slide: Option<&Slide>) -> Value {
 
 /// A deck file: its code beside the slides it makes.
 pub fn file(d: &Deck, shown: &Shown) -> Value {
-    let slide = d.manifest.and_then(|m| m.slides.get(shown.slide));
-    let has_slides = slide.is_some();
-    let mode = if has_slides || shown.mode == "code" {
+    let deck = d.manifest.filter(|m| !m.slides.is_empty());
+    let start = deck.and_then(|m| m.first_in(deck::file_name(shown.file)));
+    let slide = deck.zip(start).map(|(m, i)| &m.slides[i]);
+    let mode = if deck.is_some() || shown.mode == "code" {
         shown.mode
     } else {
         "split"
@@ -251,29 +204,25 @@ pub fn file(d: &Deck, shown: &Shown) -> Value {
     ]});
     let editor = json!({"type": "editor", "path": shown.file});
     let mut children = vec![bar];
+    children.extend(deck_notices(d));
     if mode == "code" {
-        children.extend(deck_notices(d));
         children.push(editor);
         return ui::tree(ui::stack(children));
     }
-    let side = match (d.manifest, slide) {
-        (Some(m), Some(s)) => {
-            children.push(controls(d, m, shown));
-            children.extend(deck_notices(d));
-            children.extend(slide_notice(d, s));
-            stage(d, m, shown)
-        }
-        _ => {
-            children.extend(deck_notices(d));
-            json!({"type": "stack", "children": [
-                if d.rendering {
-                    json!({"type": "progress", "label": "Manimble is rendering the deck"})
-                } else {
-                    json!({"type": "empty", "title": "No slides yet",
-                           "text": "A slide is a class with a construct method. Render shows the ones in this folder."})
-                },
-            ]})
-        }
+    // The viewer leads its pane, so it takes the pane's height.
+    let side = match deck {
+        Some(m) => json!({"type": "stack", "gap": "small", "children": [
+            deck_node(d, m, slide.map(|s| s.name.as_str())),
+            problems(d),
+        ]}),
+        None => json!({"type": "stack", "children": [
+            if d.rendering {
+                json!({"type": "progress", "label": "Manimble is rendering the deck"})
+            } else {
+                json!({"type": "empty", "title": "No slides yet",
+                       "text": "A slide is a class with a construct method. Render shows the ones in this folder."})
+            },
+        ]}),
     };
     children.push(if mode == "slides" {
         side
@@ -321,16 +270,6 @@ pub fn overview(d: Option<&Deck>, decks: &[String]) -> Value {
         }
         return ui::tree(ui::stack(children));
     };
-    let pictures: Vec<Value> = m
-        .sheets
-        .iter()
-        .enumerate()
-        .map(|(i, sheet)| {
-            let first = i * 12 + 1;
-            json!({"type": "image", "src": picture(d.key, sheet),
-                   "alt": format!("Slides {first}–{}", (first + 11).min(m.shown()))})
-        })
-        .collect();
     let items: Vec<Value> = (0..m.slides.len())
         .map(|i| {
             let s = &m.slides[i];
@@ -364,16 +303,12 @@ pub fn overview(d: Option<&Deck>, decks: &[String]) -> Value {
         })
         .collect();
     let list = json!({"type": "list", "items": items});
-    children.push(if pictures.is_empty() {
-        list
-    } else {
-        json!({"type": "split", "ratio": 0.68, "children": [
-            {"type": "stack", "gap": "small", "children": pictures},
-            list,
-        ]})
-    });
+    children.push(json!({"type": "split", "ratio": 0.68, "children": [
+        {"type": "stack", "gap": "small", "children": [deck_node(d, m, None), problems(d)]},
+        list,
+    ]}));
     let mut tree = ui::tree(ui::stack(children));
-    // The sheets take the tab's height, as a file view's viewer does.
+    // The viewer takes the tab's height, as a file view's does.
     tree["fill"] = json!(true);
     tree
 }
@@ -389,10 +324,12 @@ mod tests {
                 "slides": [
                     {"name": "Title", "file": "slides.py", "line": 6, "shown": true,
                      "builds": [{"png": "cache/Title/k/stop0.png"}], "notes": "Welcome everyone."},
-                    {"name": "Method", "file": "method.py", "line": 4, "shown": true,
-                     "builds": [{"png": "a.png"}, {"png": "b.png"}]},
+                    {"name": "Method", "file": "method.py", "line": 4, "shown": true, "hidden": true,
+                     "builds": [{"png": "a.png"}, {"png": "b.png", "notes": "Then this."}]},
                     {"name": "Broken", "file": "method.py", "line": 30, "shown": true, "builds": [],
                      "error": "name 'Txt' is not defined  (at method.py:33: t = Txt(\"x\"))"},
+                    {"name": "Spare", "file": "spare.py", "line": 2, "shown": false,
+                     "builds": [{"png": "s.png"}]},
                 ],
             })
             .to_string()
@@ -432,14 +369,12 @@ mod tests {
     }
 
     #[test]
-    fn a_deck_file_shows_its_code_beside_its_slide() {
+    fn a_deck_file_shows_its_code_beside_its_slides() {
         let m = manifest();
         let tree = file(
             &deck(Some(&m)),
             &Shown {
                 file: "talk/deck/method.py",
-                slide: 1,
-                build: 1,
                 mode: "split",
             },
         );
@@ -450,71 +385,72 @@ mod tests {
             body["children"][0],
             json!({"type": "editor", "path": "talk/deck/method.py"})
         );
-        // The picture leads its pane, so the viewer takes the pane's height.
-        assert_eq!(body["children"][1]["children"][0]["type"], "image");
+        // The viewer leads its pane, so it takes the pane's height.
+        let viewer = &body["children"][1]["children"][0];
+        assert_eq!(viewer["type"], "slides");
+        // It opens on the first slide written in this file.
+        assert_eq!(viewer["start"], "Method");
+        assert_eq!(viewer["id"], "deck-talk-1");
         assert_eq!(
-            body["children"][1]["children"][0]["src"],
-            "output:deck-talk-1/b.png"
+            (viewer["width"].as_u64(), viewer["height"].as_u64()),
+            (Some(1280), Some(720))
         );
+        let slides = viewer["slides"].as_array().unwrap();
+        assert_eq!(slides.len(), 4);
         assert_eq!(
-            body["children"][1]["children"][0]["alt"],
-            "Method, build 2 of 2"
+            slides[0],
+            json!({"title": "Title", "hidden": false, "file": "talk/deck/slides.py", "line": 6,
+                   "builds": [{"src": "output:deck-talk-1/cache/Title/k/stop0.png"}],
+                   "notes": "Welcome everyone."})
         );
-        let select = &all(&tree, "select")[0];
-        assert_eq!(select["value"], "Method");
-        assert_eq!(select["options"][2]["label"], "3 · Broken — error");
-        assert_eq!(all(&tree, "segmented").len(), 2);
-    }
-
-    #[test]
-    fn a_slide_in_another_file_links_to_its_code_and_notes_show() {
-        let m = manifest();
-        let tree = file(
-            &deck(Some(&m)),
-            &Shown {
-                file: "talk/deck/order.txt",
-                slide: 0,
-                build: 0,
-                mode: "slides",
-            },
-        );
-        let link = &all(&tree, "link")[0];
+        assert_eq!(slides[1]["hidden"], true);
         assert_eq!(
-            (link["file"].as_str(), link["line"].as_u64()),
-            (Some("talk/deck/slides.py"), Some(6))
+            slides[1]["builds"][1],
+            json!({"src": "output:deck-talk-1/b.png", "notes": "Then this."})
         );
-        let body = tree["root"]["children"].as_array().unwrap().last().unwrap();
-        assert_eq!(body["children"][0]["type"], "image");
+        assert_eq!(slides[2]["tag"], "doesn't render");
+        // A class outside order.txt is never in the show.
         assert_eq!(
-            all(&tree, "section")[0]["children"][0]["text"],
-            "Welcome everyone."
+            (slides[3]["hidden"].as_bool(), slides[3]["tag"].as_str()),
+            (Some(true), Some("not in the show"))
         );
-        assert!(all(&tree, "editor").is_empty());
-    }
-
-    #[test]
-    fn a_slide_that_fails_says_where_and_offers_the_fix() {
-        let m = manifest();
-        let tree = file(
-            &deck(Some(&m)),
-            &Shown {
-                file: "talk/deck/method.py",
-                slide: 2,
-                build: 0,
-                mode: "split",
-            },
-        );
-        let callout = &all(&tree, "callout")[0];
-        assert_eq!(callout["title"], "Broken doesn't render");
-        assert!(callout["text"].as_str().unwrap().contains("method.py:33"));
-        assert_eq!(
-            callout["actions"][0]["payload"],
-            json!({"file": "talk/deck/method.py", "line": 33})
-        );
-        assert_eq!(callout["actions"][1]["action"], "ask-agent");
         assert_eq!(
             all(&tree, "status")[0]["text"],
             "3 slides · 1 doesn't render"
+        );
+        assert_eq!(all(&tree, "diagnostics")[0]["key"], "deck-talk-1");
+    }
+
+    #[test]
+    fn the_sides_switch() {
+        let m = manifest();
+        let slides = file(
+            &deck(Some(&m)),
+            &Shown {
+                file: "talk/deck/order.txt",
+                mode: "slides",
+            },
+        );
+        let body = slides["root"]["children"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap();
+        assert_eq!(body["children"][0]["type"], "slides");
+        // order.txt has no slide of its own: the show's first.
+        assert_eq!(body["children"][0]["start"], "Title");
+        assert!(all(&slides, "editor").is_empty());
+        let code = file(
+            &deck(Some(&m)),
+            &Shown {
+                file: "talk/deck/method.py",
+                mode: "code",
+            },
+        );
+        assert!(all(&code, "slides").is_empty());
+        assert_eq!(
+            code["root"]["children"].as_array().unwrap().last().unwrap()["type"],
+            "editor"
         );
     }
 
@@ -524,8 +460,6 @@ mod tests {
             &deck(None),
             &Shown {
                 file: "talk/deck/slides.py",
-                slide: 0,
-                build: 0,
                 mode: "slides",
             },
         );
@@ -539,8 +473,6 @@ mod tests {
             &deck(Some(&missing)),
             &Shown {
                 file: "talk/deck/slides.py",
-                slide: 0,
-                build: 0,
                 mode: "split",
             },
         );
@@ -551,24 +483,38 @@ mod tests {
         );
         assert_eq!(callout["actions"][0]["payload"]["url"], INSTALL_URL);
         assert_eq!(all(&tree, "status")[0]["state"], "warn");
+        let failed = Deck {
+            job_error: Some("python3 isn't on this computer"),
+            ..deck(None)
+        };
+        let tree = file(
+            &failed,
+            &Shown {
+                file: "talk/deck/slides.py",
+                mode: "split",
+            },
+        );
+        assert_eq!(
+            all(&tree, "callout")[0]["text"],
+            "python3 isn't on this computer"
+        );
+        assert_eq!(all(&tree, "status")[0]["text"], "Couldn't render");
     }
 
     #[test]
-    fn the_tab_lists_the_show() {
+    fn the_tab_shows_the_show_and_lists_it() {
         let m = manifest();
         let tree = overview(
             Some(&deck(Some(&m))),
             &["talk/deck".into(), "old/deck".into()],
         );
         assert_eq!(tree["fill"], true);
+        let viewer = &all(&tree, "slides")[0];
+        assert!(viewer["start"].is_null());
         let list = &all(&tree, "list")[0];
         assert_eq!(list["items"][0]["title"], "1  Title");
         assert_eq!(list["items"][2]["line"], 33);
         assert_eq!(list["items"][2]["badges"][0]["tone"], "bad");
-        assert_eq!(
-            all(&tree, "image")[0]["src"],
-            "output:deck-talk-1/sheets/sheet-1-ab.jpg"
-        );
         assert_eq!(all(&tree, "select")[0]["value"], "talk/deck");
         assert_eq!(overview(None, &[])["root"]["type"], "empty");
     }

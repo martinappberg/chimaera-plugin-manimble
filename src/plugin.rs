@@ -629,23 +629,6 @@ fn file_view(cx: &Context, file: &str) -> Value {
     let d = deck_state(cx, dir);
     let m = manifest(cx, dir);
     let sel = selection(cx, file);
-    let slide = m
-        .as_ref()
-        .and_then(|m| {
-            sel["slide"]
-                .as_str()
-                .and_then(|name| m.find(name))
-                .or_else(|| m.first_in(deck::file_name(file)))
-        })
-        .unwrap_or(0);
-    let builds = m
-        .as_ref()
-        .and_then(|m| m.slides.get(slide))
-        .map_or(0, |s| s.builds.len());
-    // A file opens on its slide's last build: the whole slide.
-    let build = sel["build"].as_u64().map_or(builds.saturating_sub(1), |b| {
-        (b as usize).min(builds.saturating_sub(1))
-    });
     view::file(
         &view::Deck {
             dir,
@@ -657,8 +640,6 @@ fn file_view(cx: &Context, file: &str) -> Value {
         },
         &view::Shown {
             file,
-            slide,
-            build,
             mode: sel["mode"].as_str().unwrap_or("split"),
         },
     )
@@ -801,60 +782,18 @@ impl Plugin for Manimble {
         payload: Value,
     ) -> Result<Option<Value>, String> {
         match (view, action) {
-            ("deck", "pick" | "build" | "step" | "mode" | "render") => {
+            ("deck", "mode" | "render") => {
                 let file = claimed(&payload)?;
-                let dir = deck::deck_dir(&file).to_string();
-                match action {
-                    "pick" => {
-                        let name = payload["value"].as_str().unwrap_or("").to_string();
-                        select(&cx, &file, |o| {
-                            o.insert("slide".into(), json!(name));
-                            o.insert("build".into(), json!(0));
-                        });
-                    }
-                    "build" => {
-                        let n = payload["value"]
-                            .as_str()
-                            .and_then(|v| v.parse::<u64>().ok())
-                            .unwrap_or(1);
-                        select(&cx, &file, |o| {
-                            o.insert("build".into(), json!(n.saturating_sub(1)));
-                        });
-                    }
-                    "mode" => {
-                        let mode = payload["value"]
-                            .as_str()
-                            .filter(|m| matches!(*m, "code" | "slides"))
-                            .unwrap_or("split");
-                        select(&cx, &file, |o| {
-                            o.insert("mode".into(), json!(mode));
-                        });
-                    }
-                    "step" => {
-                        if let Some(m) = manifest(&cx, &dir) {
-                            let sel = selection(&cx, &file);
-                            let slide = sel["slide"]
-                                .as_str()
-                                .and_then(|n| m.find(n))
-                                .or_else(|| m.first_in(deck::file_name(&file)))
-                                .unwrap_or(0);
-                            let builds = m.slides.get(slide).map_or(0, |s| s.builds.len());
-                            let build =
-                                sel["build"].as_u64().map_or(builds.saturating_sub(1), |b| {
-                                    (b as usize).min(builds.saturating_sub(1))
-                                });
-                            let by = payload["by"].as_i64().unwrap_or(1);
-                            let (slide, build) = m.step(slide, build, by);
-                            let name = m.slides.get(slide).map(|s| s.name.clone());
-                            select(&cx, &file, |o| {
-                                o.insert("slide".into(), json!(name));
-                                o.insert("build".into(), json!(build));
-                            });
-                        }
-                    }
-                    _ => {
-                        let _ = start_render(&cx, &dir, "user", true);
-                    }
+                if action == "mode" {
+                    let mode = payload["value"]
+                        .as_str()
+                        .filter(|m| matches!(*m, "code" | "slides"))
+                        .unwrap_or("split");
+                    select(&cx, &file, |o| {
+                        o.insert("mode".into(), json!(mode));
+                    });
+                } else {
+                    let _ = start_render(&cx, deck::deck_dir(&file), "user", true);
                 }
                 Ok(Some(file_view(&cx, &file)))
             }

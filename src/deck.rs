@@ -165,30 +165,6 @@ impl Manifest {
                 Some(0)
             })
     }
-
-    /// One step forward or back through the builds, then the slides, as a
-    /// presenter's click does: the new (slide, build).
-    pub fn step(&self, slide: usize, build: usize, by: i64) -> (usize, usize) {
-        let Some(now) = self.slides.get(slide) else {
-            return (slide, build);
-        };
-        if by > 0 {
-            if build + 1 < now.builds.len() {
-                return (slide, build + 1);
-            }
-            return match self.slides.get(slide + 1) {
-                Some(_) => (slide + 1, 0),
-                None => (slide, build),
-            };
-        }
-        if build > 0 {
-            return (slide, build.min(now.builds.len()) - 1);
-        }
-        match slide.checked_sub(1) {
-            Some(prev) => (prev, self.slides[prev].builds.len().saturating_sub(1)),
-            None => (slide, build),
-        }
-    }
 }
 
 fn slide(v: &Value) -> Slide {
@@ -537,18 +513,6 @@ mod tests {
         assert_eq!(m.first_in("common.py"), Some(0));
         assert_eq!(m.first_in("order.txt"), Some(0));
         assert_eq!((m.number_of(2), m.number_of(3)), (Some(3), None));
-    }
-
-    #[test]
-    fn a_step_walks_builds_then_slides() {
-        let m = manifest();
-        assert_eq!(m.step(0, 0, 1), (1, 0));
-        assert_eq!(m.step(1, 0, 1), (1, 1));
-        assert_eq!(m.step(1, 2, 1), (2, 0));
-        assert_eq!(m.step(1, 0, -1), (0, 0));
-        assert_eq!(m.step(2, 0, -1), (1, 2));
-        assert_eq!(m.step(0, 0, -1), (0, 0));
-        assert_eq!(m.step(3, 0, 1), (3, 0));
     }
 
     #[test]
